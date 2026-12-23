@@ -1,0 +1,823 @@
+
+import streamlit as st
+import pandas as pd
+import subprocess
+import json
+import re
+import ipaddress
+import html
+from io import BytesIO
+from datetime import datetime
+
+from reportlab.platypus import (
+    SimpleDocTemplate,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+    LongTable
+)
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.units import mm
+
+
+# APP SETTINGS
+
+st.set_page_config(
+    page_title="LOGSENTRY",
+    page_icon="🛡️",
+    layout="wide"
+)
+
+
+# TIME FORMAT
+
+def format_windows_time(value):
+
+    try:
+        match = re.search(r"/Date\((\d+)", str(value))
+
+        if match:
+            timestamp = int(match.group(1)) / 1000
+
+            return datetime.fromtimestamp(
+                timestamp
+            ).strftime("%Y-%m-%d %H:%M:%S")
+
+        return pd.to_datetime(value).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+
+    except:
+        return str(value)
+
+
+# EXTRACT FIELDS
+
+def extract_field(message, field):
+
+    pattern = (
+        r"^\s*" + re.escape(field) +
+        r"\s*:\s*(.*?)\s*$"
+    )
+
+    match = re.search(
+        pattern,
+        str(message),
+        re.IGNORECASE | re.MULTILINE
+    )
+
+    if match:
+        return match.group(1).strip()
+
+    return "Not available"
+
+
+def extract_source_ip(message):
+
+    ip = extract_field(
+        message,
+        "Source Network Address"
+    )
+
+    if ip == "Not available":
+        ip = extract_field(
+            message,
+            "Source Address"
+        )
+
+    try:
+        return str(ipaddress.ip_address(ip))
+
+    except:
+        return "Not available"
+
+
+def extract_account(message):
+
+    account = extract_field(
+        message,
+        "Account Name"
+    )
+
+    if account == "Not available":
+        account = extract_field(
+            message,
+            "TargetUserName"
+        )
+
+    return account
+
+
+def extract_logon_type(message):
+
+    return extract_field(
+        message,
+        "Logon Type"
+    )
+
+
+# RISK ANALYSIS
+
+def calculate_risk(failed_attempts):
+
+    if failed_attempts >= 5:
+        return "High"
+
+    elif failed_attempts >= 3:
+        return "Medium"
+
+    return "Low"
+
+
+# LOG ANALYSIS
+
+def analyze_logs(df):
+
+    df = df.copy()
+
+    required = [
+        "Time",
+        "IP Address",
+        "Event"
+    ]
+
+    for column in required:
+
+        if column not in df.columns:
+            df[column] = "Not available"
+
+    failed = df[
+        df["Event"].astype(str).str.contains(
+            "failed login",
+            case=False,
+            na=False
+        )
+    ]
+
+    counts = failed["IP Address"].value_counts()
+
+    df["Failed Attempts"] = (
+        df["IP Address"].map(counts).fillna(0).astype(int)
+    )
+
+    df["Risk Level"] = df["Failed Attempts"].apply(
+        calculate_risk
+    )
+
+    df["Status"] = df["Risk Level"].apply(
+        lambda x: "Suspicious" if x != "Low" else "Normal"
+    )
+
+    return df
+
+
+# PDF REPORT
+
+def create_pdf(df):
+
+    buffer = BytesIO()
+
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        rightMargin=12 * mm,
+        leftMargin=12 * mm,
+        topMargin=12 * mm,
+        bottomMargin=12 * mm
+    )
+
+    styles = getSampleStyleSheet()
+
+    elements = []
+
+    df = df.copy()
+
+    # Ensure required columns exist
+
+    for column in [
+        "Time",
+        "Event ID",
+        "Account",
+        "Logon Type",
+        "Source IP",
+        "Risk Level"
+    ]:
+
+        if column not in df.columns:
+            df[column] = "Not available"
+
+    total = len(df)
+
+    failed_df = df[
+        df["Event ID"].astype(str) == "4625"
+    ]
+
+    successful = len(df[
+        df["Event ID"].astype(str) == "4624"
+    ])
+
+    failed = len(failed_df)
+
+    ip_counts = failed_df[
+        failed_df["Source IP"] != "Not available"
+    ]["Source IP"].value_counts()
+
+    suspicious = ip_counts[
+        ip_counts >= 3
+    ]
+
+    elements.append(
+        Paragraph(
+            "LOGSENTRY Security Analysis Report",
+            styles["Title"]
+        )
+    )
+
+    elements.append(Spacer(1, 12))
+
+    elements.append(
+        Paragraph(
+            "Generated: " +
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            styles["Normal"]
+        )
+    )
+
+    elements.append(Spacer(1, 15))
+
+    elements.append(
+        Paragraph(
+            "1. Security Summary",
+            styles["Heading2"]
+        )
+    )
+
+    summary = [
+        ["Metric", "Result"],
+        ["Total Events", str(total)],
+        ["Successful Logins", str(successful)],
+        ["Failed Logins", str(failed)],
+        ["Suspicious IPs", str(len(suspicious))]
+    ]
+
+    table = Table(
+        summary,
+        colWidths=[180, 150]
+    )
+
+    table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.darkblue),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("PADDING", (0, 0), (-1, -1), 7)
+        ])
+    )
+
+    elements.append(table)
+
+    elements.append(Spacer(1, 18))
+
+    elements.append(
+        Paragraph(
+            "2. Failed Login Details",
+            styles["Heading2"]
+        )
+    )
+
+    data = [[
+        "Time",
+        "Event ID",
+        "Account",
+        "Logon Type",
+        "Source IP",
+        "Risk Level"
+    ]]
+
+    for _, row in failed_df.iterrows():
+
+        data.append([
+            str(row["Time"]),
+            str(row["Event ID"]),
+            str(row["Account"]),
+            str(row["Logon Type"]),
+            str(row["Source IP"]),
+            str(row["Risk Level"])
+        ])
+
+    if len(data) == 1:
+
+        elements.append(
+            Paragraph(
+                "No failed login events found.",
+                styles["Normal"]
+            )
+        )
+
+    else:
+
+        failed_table = LongTable(
+            data,
+            colWidths=[120, 55, 110, 65, 105, 65],
+            repeatRows=1
+        )
+
+        failed_table.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.darkblue),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("PADDING", (0, 0), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "TOP")
+            ])
+        )
+
+        elements.append(failed_table)
+
+    elements.append(Spacer(1, 18))
+
+    elements.append(
+        Paragraph(
+            "3. Suspicious IP Analysis",
+            styles["Heading2"]
+        )
+    )
+
+    if suspicious.empty:
+
+        elements.append(
+            Paragraph(
+                "No repeated failed-login IP patterns found.",
+                styles["Normal"]
+            )
+        )
+
+    else:
+
+        for ip, count in suspicious.items():
+
+            elements.append(
+                Paragraph(
+                    f"IP: {html.escape(str(ip))} | "
+                    f"Failed Attempts: {count}",
+                    styles["Normal"]
+                )
+            )
+
+    elements.append(Spacer(1, 18))
+
+    elements.append(
+        Paragraph(
+            "4. Security Observation",
+            styles["Heading2"]
+        )
+    )
+
+    elements.append(
+        Paragraph(
+            "Repeated failed login attempts may indicate "
+            "suspicious activity. Further investigation "
+            "is recommended. These indicators do not "
+            "independently prove malicious activity.",
+            styles["Normal"]
+        )
+    )
+
+    doc.build(elements)
+
+    buffer.seek(0)
+
+    return buffer.getvalue()
+
+
+# SESSION DATA
+
+if "logs" not in st.session_state:
+
+    st.session_state.logs = pd.DataFrame({
+        "Time": ["09:00", "09:05", "09:10"],
+        "IP Address": [
+            "192.168.1.10",
+            "192.168.1.12",
+            "192.168.1.15"
+        ],
+        "Event": [
+            "Successful Login",
+            "Failed Login",
+            "Failed Login"
+        ]
+    })
+
+
+if "windows_logs" not in st.session_state:
+
+    st.session_state.windows_logs = pd.DataFrame()
+
+
+# SIDEBAR
+
+st.sidebar.title("🛡️ LOGSENTRY")
+
+st.sidebar.caption(
+    "Advanced Security Log Analyzer"
+)
+
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "Dashboard",
+        "Upload Logs",
+        "Windows Logs",
+        "Reports",
+        "About"
+    ]
+)
+
+
+# DASHBOARD
+
+if page == "Dashboard":
+
+    st.title("🛡️ LOGSENTRY Dashboard")
+
+    df = analyze_logs(
+        st.session_state.logs
+    )
+
+    failed = int(
+        df["Event"].astype(str).str.contains(
+            "failed login",
+            case=False,
+            na=False
+        ).sum()
+    )
+
+    suspicious = len(
+        df[
+            df["Status"] == "Suspicious"
+        ]
+    )
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("Total Events", len(df))
+
+    c2.metric("Failed Logins", failed)
+
+    c3.metric("Suspicious Events", suspicious)
+
+    st.subheader("Security Activity")
+
+    st.bar_chart(
+        df["Event"].value_counts()
+    )
+
+    st.subheader("Event Details")
+
+    st.dataframe(
+        df,
+        width="stretch",
+        hide_index=True
+    )
+
+
+# UPLOAD LOGS
+
+elif page == "Upload Logs":
+
+    st.title("📂 Upload Security Logs")
+
+    uploaded = st.file_uploader(
+        "Upload CSV File",
+        type=["csv"]
+    )
+
+    st.info(
+        "Required columns: Time, IP Address, Event"
+    )
+
+    if uploaded:
+
+        try:
+
+            new_df = pd.read_csv(uploaded)
+
+            required = [
+                "Time",
+                "IP Address",
+                "Event"
+            ]
+
+            if all(
+                col in new_df.columns
+                for col in required
+            ):
+
+                st.session_state.logs = new_df
+
+                result = analyze_logs(new_df)
+
+                st.success(
+                    "CSV uploaded successfully!"
+                )
+
+                st.dataframe(
+                    result,
+                    width="stretch",
+                    hide_index=True
+                )
+
+            else:
+
+                st.error(
+                    "Required columns are missing."
+                )
+
+        except Exception as error:
+
+            st.error(str(error))
+
+
+# WINDOWS LOGS
+
+elif page == "Windows Logs":
+
+    st.title("🖥️ Windows Security Logs")
+
+    st.info(
+        "Event ID 4624 = Successful Login\n\n"
+        "Event ID 4625 = Failed Login"
+    )
+
+    if st.button("Load Windows Security Logs"):
+
+        command = (
+            "Get-WinEvent -FilterHashtable "
+            "@{LogName='Security'; Id=4624,4625} "
+            "-MaxEvents 500 -ErrorAction Stop | "
+            "Select-Object TimeCreated, Id, Message | "
+            "ConvertTo-Json -Depth 3"
+        )
+
+        try:
+
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    command
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+
+            if result.returncode != 0:
+
+                st.error(
+                    "Could not read Windows Security Logs."
+                )
+
+                st.code(result.stderr[-2000:])
+
+            elif not result.stdout.strip():
+
+                st.warning("No events found.")
+
+            else:
+
+                events = json.loads(result.stdout)
+
+                if isinstance(events, dict):
+                    events = [events]
+
+                records = []
+
+                for event in events:
+
+                    event_id = int(event.get("Id", 0))
+
+                    if event_id not in [4624, 4625]:
+                        continue
+
+                    message = event.get("Message", "")
+
+                    records.append({
+
+                        "Time": format_windows_time(
+                            event.get("TimeCreated")
+                        ),
+
+                        "Event ID": event_id,
+
+                        "Event Type": (
+                            "Failed Login"
+                            if event_id == 4625
+                            else "Successful Login"
+                        ),
+
+                        "Account": extract_account(message),
+
+                        "Logon Type": extract_logon_type(message),
+
+                        "Source IP": extract_source_ip(message)
+
+                    })
+
+                windows_df = pd.DataFrame(records)
+
+                if windows_df.empty:
+
+                    st.warning("No matching login events found.")
+
+                else:
+
+                    failed_df = windows_df[
+                        windows_df["Event ID"] == 4625
+                    ].copy()
+
+                    successful_df = windows_df[
+                        windows_df["Event ID"] == 4624
+                    ]
+
+                    ip_counts = failed_df[
+                        failed_df["Source IP"] != "Not available"
+                    ]["Source IP"].value_counts()
+
+                    failed_df["Failed Attempts"] = (
+                        failed_df["Source IP"]
+                        .map(ip_counts)
+                        .fillna(0)
+                        .astype(int)
+                    )
+
+                    failed_df["Risk Level"] = (
+                        failed_df["Failed Attempts"]
+                        .apply(calculate_risk)
+                    )
+
+                    windows_df["Risk Level"] = "Low"
+
+                    windows_df.loc[
+                        failed_df.index,
+                        "Risk Level"
+                    ] = failed_df["Risk Level"]
+
+                    st.session_state.windows_logs = windows_df
+
+                    c1, c2, c3 = st.columns(3)
+
+                    c1.metric(
+                        "Total Events",
+                        len(windows_df)
+                    )
+
+                    c2.metric(
+                        "Failed Logins",
+                        len(failed_df)
+                    )
+
+                    c3.metric(
+                        "Successful Logins",
+                        len(successful_df)
+                    )
+
+                    st.subheader("Failed Login IP Analysis")
+
+                    if ip_counts.empty:
+
+                        st.info(
+                            "No source IP information available."
+                        )
+
+                    else:
+
+                        analysis = ip_counts.rename(
+                            "Failed Attempts"
+                        ).reset_index()
+
+                        analysis.columns = [
+                            "Source IP",
+                            "Failed Attempts"
+                        ]
+
+                        analysis["Risk Level"] = (
+                            analysis["Failed Attempts"]
+                            .apply(calculate_risk)
+                        )
+
+                        st.dataframe(
+                            analysis,
+                            width="stretch",
+                            hide_index=True
+                        )
+
+                    suspicious = ip_counts[ip_counts >= 3]
+
+                    if suspicious.empty:
+
+                        st.success(
+                            "No repeated failed-login IP patterns found."
+                        )
+
+                    else:
+
+                        for ip, count in suspicious.items():
+
+                            st.warning(
+                                f"{ip}: {count} failed attempts"
+                            )
+
+                    st.subheader("Complete Windows Events")
+
+                    st.dataframe(
+                        windows_df,
+                        width="stretch",
+                        hide_index=True
+                    )
+
+                    st.success(
+                        "Windows security logs loaded successfully!"
+                    )
+
+        except Exception as error:
+
+            st.error(f"Error: {error}")
+
+
+# REPORTS
+
+elif page == "Reports":
+
+    st.title("📄 LOGSENTRY Security Reports")
+
+    windows_df = st.session_state.windows_logs
+
+    if windows_df.empty:
+
+        st.info(
+            "First load Windows Security Logs."
+        )
+
+    else:
+
+        st.success(
+            "Windows security data is ready."
+        )
+
+        st.metric(
+            "Available Events",
+            len(windows_df)
+        )
+
+        st.dataframe(
+            windows_df,
+            width="stretch",
+            hide_index=True
+        )
+
+        pdf = create_pdf(windows_df)
+
+        st.download_button(
+            "📥 Download Advanced PDF Report",
+            data=pdf,
+            file_name="LOGSENTRY_Advanced_Report.pdf",
+            mime="application/pdf"
+        )
+
+
+# ABOUT
+
+elif page == "About":
+
+    st.title("About LOGSENTRY")
+
+    st.write("""
+    LOGSENTRY is a Python-based Security Log Analyzer.
+
+    Features:
+
+    - CSV Log Analysis
+    - Windows Security Event Integration
+    - Failed Login Detection
+    - Account Name Extraction
+    - Logon Type Analysis
+    - Source IP Extraction
+    - Suspicious IP Detection
+    - Risk Level Classification
+    - PDF Security Reports
+
+    This is an educational defensive cybersecurity project.
+    """)
+
+Time,IP Address,Event
+09:00,192.168.1.10,Successful Login
+09:05,192.168.1.15,Failed Login
+09:06,192.168.1.15,Failed Login
+09:07,192.168.1.15,Failed Login
+09:10,192.168.1.20,Successful Login
